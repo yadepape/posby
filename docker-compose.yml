@@ -1,0 +1,167 @@
+version: '3.8'
+
+services:
+  # Base de données PostgreSQL
+  postgres:
+    image: postgres:15-alpine
+    container_name: posbi-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: posbi_restaurant
+      POSTGRES_USER: posbi_user
+      POSTGRES_PASSWORD: posbi_password
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
+    ports:
+      - "5432:5432"
+    networks:
+      - posbi-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U posbi_user -d posbi_restaurant"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Cache Redis (optionnel)
+  redis:
+    image: redis:7-alpine
+    container_name: posbi-redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes --requirepass posbi_redis_password
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    networks:
+      - posbi-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "--raw", "incr", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # Application POSBI
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: posbi-app
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: 5000
+      
+      # Base de données
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: posbi_restaurant
+      DB_USER: posbi_user
+      DB_PASSWORD: posbi_password
+      
+      # JWT
+      JWT_SECRET: your-super-secret-jwt-key-change-this-in-production
+      JWT_EXPIRES_IN: 24h
+      
+      # Redis
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: posbi_redis_password
+      
+      # Upload
+      UPLOAD_PATH: /app/uploads
+      MAX_FILE_SIZE: 5242880
+      
+      # Client URL
+      CLIENT_URL: http://localhost:3000
+      
+      # Sécurité
+      RATE_LIMIT_WINDOW_MS: 900000
+      RATE_LIMIT_MAX_REQUESTS: 100
+    volumes:
+      - uploads_data:/app/uploads
+      - logs_data:/app/logs
+    ports:
+      - "5000:5000"
+    networks:
+      - posbi-network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  # Nginx reverse proxy (optionnel pour production)
+  nginx:
+    image: nginx:alpine
+    container_name: posbi-nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/ssl:/etc/nginx/ssl:ro
+      - uploads_data:/var/www/uploads:ro
+    networks:
+      - posbi-network
+    depends_on:
+      - app
+    profiles:
+      - production
+
+  # Monitoring avec Prometheus (optionnel)
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: posbi-prometheus
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    networks:
+      - posbi-network
+    profiles:
+      - monitoring
+
+  # Grafana pour les dashboards (optionnel)
+  grafana:
+    image: grafana/grafana:latest
+    container_name: posbi-grafana
+    restart: unless-stopped
+    ports:
+      - "3001:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    volumes:
+      - grafana_data:/var/lib/grafana
+    networks:
+      - posbi-network
+    profiles:
+      - monitoring
+
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+  uploads_data:
+    driver: local
+  logs_data:
+    driver: local
+  prometheus_data:
+    driver: local
+  grafana_data:
+    driver: local
+
+networks:
+  posbi-network:
+    driver: bridge
